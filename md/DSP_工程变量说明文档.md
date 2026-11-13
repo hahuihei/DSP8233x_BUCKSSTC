@@ -87,12 +87,12 @@
 |------|------|
 | `monitor_sstc_eta_v` | 电压软约束松弛量 η_v |
 | `monitor_sstc_eta_i` | 电流软约束松弛量 η_i |
-| `monitor_eta_v_active_cnt` | η_v 激活累计次数 |
-| `monitor_eta_i_active_cnt` | η_i 激活累计次数 |
-| `monitor_eta_v_hist[20]` | η_v 每次激活峰值历史 |
-| `monitor_eta_i_hist[20]` | η_i 每次激活峰值历史 |
-| `monitor_eta_v_hist_idx` | η_v 历史写入位置 |
-| `monitor_eta_i_hist_idx` | η_i 历史写入位置 |
+| `monitor_eta_v_cycles` | η_v 越界累计拍数（每拍判断） |
+| `monitor_eta_i_cycles` | η_i 越界累计拍数（每拍判断） |
+| `monitor_eta_v_log[100]` | η_v 逐拍记录（写满 100 点即停） |
+| `monitor_eta_i_log[100]` | η_i 逐拍记录（写满 100 点即停） |
+| `monitor_eta_log_idx` | 逐拍日志已记录点数 |
+| `monitor_eta_log_full` | =1 表示逐拍日志已写满 |
 
 ---
 

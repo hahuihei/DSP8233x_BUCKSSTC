@@ -19,6 +19,8 @@ static QProblem *qp = 0;
 static Options    qpOptions;
 static int        qpInited = 0;
 
+volatile float32 monitor_mpcc_hotstart_us = 0.0f;  /* 剖面: 仅 init/hotstart 调用本身的耗时 */
+
 #define NV   QP_NV   /* 13 */
 #define NC   QP_NC   /* 10 */
 #define Np   QP_NP   /* 5 */
@@ -98,11 +100,16 @@ int QPOASES_Solve(
 
         qpOptions.setToMPC();
         qpOptions.printLevel = PL_NONE;
+        qpOptions.numRefinementSteps = 0;   /* 单精度默认 2 → KKT 每次求解要解 3 遍; 置 0 只解 1 遍 */
 
         qp = new QProblem(NV, NC);
         if (qp == 0) return -1;
         qp->setOptions(qpOptions);
         qpInited = 1;
+
+        /* 新建 QP(首次上电 / 换负载)后的第一拍: Δu 基准取本拍的稳态占空比,
+           否则会用切换前的旧占空比当基准, 把"换档本身需要的大跳变"当成违规去惩罚 */
+        prev_u = us_ref;
     }
 
     /* ---- Every cycle: bounds & linear term ---- */
@@ -130,11 +137,16 @@ int QPOASES_Solve(
 
     if (qp == 0) return -1;
 
-    nWSR = 80;
+    nWSR = 30;   /* 热启动上限; 若 monitor_qp_exit 变非 0 说明不够, 逐级加回 */
 
-    retval = (qpInited == 1)
-        ? qp->init(H, g_vec, Aeq, lb, ub, lbA, ubA, nWSR, &cputime)
-        : qp->hotstart(g_vec, lb, ub, lbA, ubA, nWSR, &cputime);
+    {
+        Uint32 t_h0 = CpuTimer2Regs.TIM.all;
+        retval = (qpInited == 1)
+            ? qp->init(H, g_vec, Aeq, lb, ub, lbA, ubA, nWSR, &cputime)
+            : qp->hotstart(g_vec, lb, ub, lbA, ubA, nWSR, &cputime);
+        Uint32 t_h1 = CpuTimer2Regs.TIM.all;
+        monitor_mpcc_hotstart_us = (float32)(t_h0 - t_h1) / 150.0f;
+    }
 
     qpInited = 2;
 

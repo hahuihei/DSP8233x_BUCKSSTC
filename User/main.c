@@ -13,16 +13,25 @@
 #define PI_MATCH_MPC       0
 #define TARGET_CYCLE_US    1370   /* 目标周期(µs), 取 MPC 模式下 monitor_control_cycle 的值 */
 
-/* 负载检测去抖: 连续 RL_VOTE_N 拍一致才切换, 切换后锁存 RL_LOCK_M 拍不再检测 */
-#define RL_VOTE_N   2     /* 连续一致拍数 */
-#define RL_LOCK_M   20    /* 切换后锁存拍数 */
+/* 负载检测去抖: 连续 RL_VOTE_N 拍一致才切换, 切换后锁存 RL_LOCK_M 拍不再检测.
+   RL_VOTE_N 必须大于滤波穿越一个中间量化区间的拍数(约 1.1/RL_FILT_A),
+   否则负载 10→14 会被判成 10→12→14 */
+#define RL_VOTE_N   10    /* 连续一致拍数(≈27ms) */
+#define RL_LOCK_M   40    /* 切换后锁存拍数 */
+#define RL_FILT_A   0.50f /* V/I 各自一阶低通系数(每拍), 越小越平滑 */
+
+/* 负载量化: 按 RL_STEP 欧步进取整(就近取整), 检出值需落在 [RL_MIN, RL_MAX) 内 */
+#define RL_STEP     2.0f  /* 量化步进(欧): 3欧→4欧, 1欧→2欧 */
+#define RL_MIN      2.0f  /* 有效范围下限(含) */
+#define RL_MAX      22.0f /* 有效范围上限(不含) */
 
 #define EXPERIMENT_STEP_CURRENT  0
 
 #if EXPERIMENT_STEP_CURRENT
-#define STEP_LOW         2.0f
+#define STEP_LOW         2.5f
 #define STEP_HIGH        1.5f
 #define STEP_DURATION    1.0f
+#define STEP_RL          14.0f   /* 阶跃实验固定负载(欧), 不做在线检测 */
 static float32 step_sequence[] = { STEP_LOW, STEP_HIGH };
 #define STEP_NUM  (sizeof(step_sequence) / sizeof(step_sequence[0]))
 #endif
@@ -34,7 +43,7 @@ volatile Uint16 system_state = SYSTEM_READY;
 volatile Uint16 control_mode = CONTROL_MODE_CURRENT;
 
 /* === Dual-output targets (matching paper SSTC) === */
-float32 current_target = 2.0f;       /* yt[1] — current tracking */
+float32 current_target = 1.5f;       /* yt[1] — current tracking */
 float32 voltage_target = 20.0f;    /* = current * RL, 切负载时同步更新 */
 
 /* ---- monitor ---- */
@@ -47,6 +56,10 @@ volatile float32 monitor_control_cycle     = 0.0f;    /* 整个控制周期耗�
 extern volatile float32 monitor_mpcc_duty_cycle;
 extern volatile float32 monitor_mpcc_us_ref;
 extern volatile float32 monitor_mpcc_delta_duty;
+
+/* 负载电阻检测监控 */
+volatile float32 monitor_r_eff             = 0.0f;    /* 本拍原始计算电阻 voltage/current (欧) */
+volatile float32 monitor_detected_RL       = BUCK_RL; /* 当前生效负载(取整+去抖后, 欧) */
 
 /* === 数据导出用历史数组 (CCS Memory Browser 导出到 Excel) === */
 #define LOG_N 100
@@ -99,6 +112,13 @@ void main(void)
     MPCC_SetControlMode(control_mode);
     PID_Init();
 
+#if CTL_MPC && EXPERIMENT_STEP_CURRENT
+    /* 阶跃实验: 负载固定 STEP_RL, 初始化时就按固定阻值建模型(替代在线检测) */
+    SSTC_SetRL(STEP_RL);
+    MPCC_RecomputeModel(STEP_RL);
+    monitor_detected_RL = STEP_RL;
+#endif
+
     PWM_GPIO_Init();
     PWM_Init();
     ADC_Init();
@@ -134,21 +154,42 @@ void main(void)
         float32 target = current_target;
 
 #if CTL_MPC
+#if EXPERIMENT_STEP_CURRENT
+        /* 阶跃实验: 负载固定 STEP_RL, 不做在线检测 */
+        if (current_filtered > 0.05f) monitor_r_eff = voltage / current_filtered;
+        monitor_detected_RL = STEP_RL;
+        voltage_target = current_target * STEP_RL;
+#else
         /* 检测负载电阻(带去抖), 变化时更新 SSTC K 值和电压目标 */
         {
             static float32 detected_RL = BUCK_RL;   /* 当前生效负载 */
             static float32 candidate_RL = BUCK_RL;  /* 候选负载 */
             static Uint16  vote_count = 0;          /* 连续一致计数 */
             static Uint16  lock_count = 0;          /* 切换后锁存计数 */
+            static float32 v_filt = 0.0f;           /* 电压一阶低通状态 */
+            static float32 i_filt = 0.0f;           /* 电流一阶低通状态 */
+            static Uint16  filt_init = 0;           /* 首拍用采样值初始化, 避免启动瞬态 */
             float32 r_eff;
 
-            if (current_filtered > 0.05f) {
-                r_eff = voltage / current_filtered;
-                /* 判断阻值区间 */
-                if      (r_eff >= 3.5f && r_eff <= 7.5f)  r_eff = 5.0f;
-                else if (r_eff >= 7.5f && r_eff <= 12.5f) r_eff = 10.0f;
-                else if (r_eff >= 12.5f && r_eff <= 17.5f) r_eff = 15.0f;
-                else                                       r_eff = detected_RL; /* 保持 */
+            /* 先分别对 V、I 做一阶低通, 再相除, 避免单拍比值把噪声放大 */
+            if (!filt_init) {
+                v_filt = voltage;
+                i_filt = current_filtered;
+                filt_init = 1;
+            } else {
+                v_filt += RL_FILT_A * (voltage - v_filt);
+                i_filt += RL_FILT_A * (current_filtered - i_filt);
+            }
+
+            if (i_filt > 0.05f) {
+                r_eff = v_filt / i_filt;
+                monitor_r_eff = r_eff;              /* 记录原始计算电阻(量化前) */
+                /* 按 RL_STEP 就近量化, 超出 [RL_MIN,RL_MAX) 则保持原值 */
+                if (r_eff >= RL_MIN && r_eff < RL_MAX) {
+                    r_eff = RL_STEP * (float32)((Uint16)(r_eff / RL_STEP + 0.5f));
+                } else {
+                    r_eff = detected_RL;
+                }
             } else {
                 r_eff = detected_RL;
             }
@@ -173,8 +214,10 @@ void main(void)
                 candidate_RL = detected_RL;
             }
 
+            monitor_detected_RL = detected_RL;       /* 当前生效负载(去抖后) */
             voltage_target = current_target * detected_RL;
         }
+#endif
         MPCC_Controller(current_target, voltage_target, voltage, current_filtered, &duty);
 #else
         PID_Controller(target, current_filtered, &duty);

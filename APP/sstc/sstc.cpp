@@ -38,9 +38,9 @@ static int     sstc_inited = 0;
 /* SSTC 开关: 1=启用 SSTC 软约束优化, 0=直接用理想占空比(调试用) */
 #define SSTC_ENABLE  1
 
-/* η 软约束激活判定阈值: 大于此值视为激活(远大于数值毛刺 1e-4) */
+/* η 软约束激活判定阈值: 大于此值视为越界(远大于数值毛刺 1e-4) */
 #define ETA_ACTIVE_TH  0.01f
-#define ETA_HIST_LEN   20     /* 历史记录长度(记录最近20次激活的峰值) */
+#define ETA_ZERO_TH    0.001f /* η 显示死区: 小于此值(无意义数值毛刺)直接置 0 */
 
 /* Monitor */
 volatile float32 monitor_sstc_Kv      = 0.0f;
@@ -51,18 +51,18 @@ volatile float32 monitor_sstc_us      = 0.0f;
 volatile float32 monitor_sstc_obj     = 0.0f;
 volatile float32 monitor_sstc_eta_v   = 0.0f;   /* 电压松弛 η_v */
 volatile float32 monitor_sstc_eta_i   = 0.0f;   /* 电流松弛 η_i */
+volatile float32 monitor_sstc_hotstart_us = 0.0f;  /* 剖面: 仅 hotstart 调用本身的耗时 */
 
-/* η 松弛激活监控: 记录每次激活的峰值(历史数组) */
-volatile Uint32  monitor_eta_v_active_cnt = 0;   /* η_v 激活累计次数 */
-volatile Uint32  monitor_eta_i_active_cnt = 0;   /* η_i 激活累计次数 */
-volatile float32 monitor_eta_v_hist[ETA_HIST_LEN] = {0};  /* η_v 每次激活峰值 */
-volatile float32 monitor_eta_i_hist[ETA_HIST_LEN] = {0};  /* η_i 每次激活峰值 */
-volatile Uint16  monitor_eta_v_hist_idx = 0;   /* 下一个写入位置 */
-volatile Uint16  monitor_eta_i_hist_idx = 0;
-static float32   eta_v_prev = 0.0f;              /* 上一拍 η_v (边沿检测) */
-static float32   eta_i_prev = 0.0f;              /* 上一拍 η_i (边沿检测) */
-static float32   eta_v_peak_cur = 0.0f;          /* 当前激活期间的峰值 */
-static float32   eta_i_peak_cur = 0.0f;
+/* η 逐拍记录: 每个控制周期都写一条, 写满 ETA_LOG_N 点后停止(便于导出到 Excel) */
+#define ETA_LOG_N    100   /* 逐拍日志长度 */
+#define ETA_LOG_DEC  1     /* 抽点: 每 ETA_LOG_DEC 拍记一条, 1=每拍都记 */
+volatile float32 monitor_eta_v_log[ETA_LOG_N] = {0};   /* η_v 逐拍值 */
+volatile float32 monitor_eta_i_log[ETA_LOG_N] = {0};   /* η_i 逐拍值 */
+volatile Uint16  monitor_eta_log_idx   = 0;            /* 已记录点数 */
+volatile Uint16  monitor_eta_log_full  = 0;            /* =1 表示已写满, 停止记录 */
+volatile Uint32  monitor_eta_v_cycles  = 0;            /* η_v 越界累计拍数 */
+volatile Uint32  monitor_eta_i_cycles  = 0;            /* η_i 越界累计拍数 */
+static   Uint16  eta_log_dec_cnt = 0;                  /* 抽点计数器 */
 
 /* Independent QProblem: 5 vars [y1,y2,u,eta_v,eta_i], 2 equalities + 4 soft constraints */
 static QProblem     *sstc_qp = 0;
@@ -100,10 +100,23 @@ static void SSTC_CalcK(float32 RL)
 
 extern "C" void SSTC_Init(void)
 {
+    Uint16 i;
+
     SSTC_CalcK(BUCK_RL);
     sstc_inited = 1;
     monitor_sstc_Kv = K[0];
     monitor_sstc_Ki = K[1];
+
+    /* η 日志/计数清零, 保证上电后从 0 开始记录 */
+    for (i = 0; i < ETA_LOG_N; i++) {
+        monitor_eta_v_log[i] = 0.0f;
+        monitor_eta_i_log[i] = 0.0f;
+    }
+    monitor_eta_log_idx      = 0;
+    monitor_eta_log_full     = 0;
+    monitor_eta_v_cycles     = 0;
+    monitor_eta_i_cycles     = 0;
+    eta_log_dec_cnt = 0;
 }
 
 /* 负载电阻变化时调用: 重算K, 丢弃旧QP, 下次自动重建 */
@@ -157,6 +170,7 @@ extern "C" void SSTC_Compute(
         if (sstc_qp == 0) { *us = 0.5f; ys[0]=K[0]*0.5f; ys[1]=K[1]*0.5f; return; }
         sstc_opt.setToMPC();
         sstc_opt.printLevel = PL_NONE;
+        sstc_opt.numRefinementSteps = 0;   /* 单精度默认 2 → KKT 每次求解要解 3 遍; 置 0 只解 1 遍 */
         sstc_qp->setOptions(sstc_opt);
 
         /* H = 2*diag(0, 0, R, Q_v, Q_i) */
@@ -202,8 +216,13 @@ extern "C" void SSTC_Compute(
         sstc_ubA[3] =  yt[0];
         sstc_ubA[4] = -yt[1];
         sstc_ubA[5] =  yt[1];
-        int nWSR = 50; float cpu = 0.0f;
-        sstc_qp->hotstart(g_vec, sstc_lb, sstc_ub, sstc_lbA, sstc_ubA, nWSR, &cpu);
+        int nWSR = 15; float cpu = 0.0f;   /* 热启动通常 3~8 次收敛, 15 足够; 超限会回退 */
+        {
+            Uint32 t_h0 = CpuTimer2Regs.TIM.all;
+            sstc_qp->hotstart(g_vec, sstc_lb, sstc_ub, sstc_lbA, sstc_ubA, nWSR, &cpu);
+            Uint32 t_h1 = CpuTimer2Regs.TIM.all;
+            monitor_sstc_hotstart_us = (float32)(t_h0 - t_h1) / 150.0f;
+        }
         sstc_qp->getPrimalSolution(sstc_x);
     }
 
@@ -217,36 +236,21 @@ extern "C" void SSTC_Compute(
     monitor_sstc_us   = *us;    monitor_sstc_obj = sstc_qp->getObjVal();
     monitor_sstc_eta_v = sstc_x[3];
     monitor_sstc_eta_i = sstc_x[4];
-    if (monitor_sstc_eta_v < 0.0f) monitor_sstc_eta_v = 0.0f;  /* η≥0, 消除数值毛刺 */
-    if (monitor_sstc_eta_i < 0.0f) monitor_sstc_eta_i = 0.0f;
+    if (monitor_sstc_eta_v < ETA_ZERO_TH) monitor_sstc_eta_v = 0.0f;  /* η≥0, 毛刺/极小值归零 */
+    if (monitor_sstc_eta_i < ETA_ZERO_TH) monitor_sstc_eta_i = 0.0f;
 
-    /* 检测 η 激活边沿, 记录每次激活的峰值到历史数组 */
-    if (monitor_sstc_eta_v > ETA_ACTIVE_TH) {
-        if (eta_v_prev <= ETA_ACTIVE_TH) {
-            monitor_eta_v_active_cnt++;                     /* 上升沿: 新一次激活 */
-            eta_v_peak_cur = monitor_sstc_eta_v;
-        } else if (monitor_sstc_eta_v > eta_v_peak_cur) {
-            eta_v_peak_cur = monitor_sstc_eta_v;            /* 更新峰值 */
+    /* 逐拍记录: 每拍写一条, 写满 ETA_LOG_N 点后停止(monitor_eta_log_full=1) */
+    if (!monitor_eta_log_full) {
+        if (++eta_log_dec_cnt >= ETA_LOG_DEC) {
+            eta_log_dec_cnt = 0;
+            monitor_eta_v_log[monitor_eta_log_idx] = monitor_sstc_eta_v;
+            monitor_eta_i_log[monitor_eta_log_idx] = monitor_sstc_eta_i;
+            monitor_eta_log_idx++;
+            if (monitor_eta_log_idx >= ETA_LOG_N) monitor_eta_log_full = 1;
         }
-    } else if (eta_v_prev > ETA_ACTIVE_TH) {
-        /* 下降沿: 激活结束, 峰值存入历史(循环写入) */
-        monitor_eta_v_hist[monitor_eta_v_hist_idx % ETA_HIST_LEN] = eta_v_peak_cur;
-        monitor_eta_v_hist_idx++;
     }
-    eta_v_prev = monitor_sstc_eta_v;
-
-    if (monitor_sstc_eta_i > ETA_ACTIVE_TH) {
-        if (eta_i_prev <= ETA_ACTIVE_TH) {
-            monitor_eta_i_active_cnt++;                     /* 上升沿: 新一次激活 */
-            eta_i_peak_cur = monitor_sstc_eta_i;
-        } else if (monitor_sstc_eta_i > eta_i_peak_cur) {
-            eta_i_peak_cur = monitor_sstc_eta_i;            /* 更新峰值 */
-        }
-    } else if (eta_i_prev > ETA_ACTIVE_TH) {
-        monitor_eta_i_hist[monitor_eta_i_hist_idx % ETA_HIST_LEN] = eta_i_peak_cur;
-        monitor_eta_i_hist_idx++;
-    }
-    eta_i_prev = monitor_sstc_eta_i;
+    if (monitor_sstc_eta_v > ETA_ACTIVE_TH) monitor_eta_v_cycles++;
+    if (monitor_sstc_eta_i > ETA_ACTIVE_TH) monitor_eta_i_cycles++;
 }
 
 extern "C" float32 SSTC_Gain(Uint16 idx) { return (idx < 2) ? K[idx] : 0.0f; }
